@@ -1,0 +1,11 @@
+.gitignore
+.github
+node_modules/
+test/
+.vscode/
+
+.travis.yml
+.editorconfig
+.eslintrc
+.prettierrc
+
