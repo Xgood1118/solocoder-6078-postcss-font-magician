@@ -2,6 +2,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const https = require('https');
+const http = require('http');
 const getDirectoryFonts = require('directory-fonts-complete');
 
 // Options
@@ -20,7 +22,12 @@ const defaultOptions = {
 	formats: [ 'local', 'eot', 'woff2', 'woff' ],
 	hosted: [],
 	display: '',
-	protocol: ''
+	protocol: '',
+	criticalFonts: [],
+	preloadOutput: null,
+	performanceReport: null,
+	subset: {},
+	fallbacks: {}
 };
 const initialFoundries = {
 	custom: {},
@@ -229,6 +236,429 @@ function generateFont(postcss, node, family, fontFaceRules, options, defaultOpti
 	return fontFaceRules;
 }
 
+// Preload & Performance Report Helpers
+
+function extractFontUrls(srcValue) {
+	const urls = [];
+	const urlRegex = /url\(([^)]+)\)/g;
+	const formatRegex = /format\("?([^")]+)"?\)/g;
+	let urlMatch;
+	let formatMatch;
+	const srcParts = srcValue.split(',');
+
+	srcParts.forEach(part => {
+		const urlExec = /url\(([^)]+)\)/.exec(part);
+		const formatExec = /format\("?([^")]+)"?\)/.exec(part);
+		if (urlExec) {
+			let url = urlExec[1].replace(/^['"]|['"]$/g, '').replace(/\?#$/, '');
+			const format = formatExec ? formatExec[1] : '';
+			urls.push({ url, format });
+		}
+	});
+
+	return urls;
+}
+
+function isCriticalFont(family, weight, style, criticalFonts) {
+	if (!criticalFonts || !criticalFonts.length) return false;
+
+	const cleanFamily = getQuoteless(family);
+
+	return criticalFonts.some(crit => {
+		if (typeof crit === 'string') {
+			return crit === cleanFamily;
+		}
+		if (crit && typeof crit === 'object') {
+			const critFamily = getQuoteless(crit.family || '');
+			if (critFamily !== cleanFamily) return false;
+			if (crit.weight && crit.weight !== weight) return false;
+			if (crit.style && crit.style !== style) return false;
+			return true;
+		}
+		return false;
+	});
+}
+
+function escapeHtmlAttr(str) {
+	return String(str)
+		.replace(/&/g, '&amp;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&#39;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;');
+}
+
+function generatePreloadLinks(fontFaces, criticalFonts) {
+	const links = [];
+	const seen = new Set();
+
+	fontFaces.forEach(ff => {
+		const cleanFamily = getQuoteless(ff.family);
+		if (!isCriticalFont(ff.family, ff.weight, ff.style, criticalFonts)) return;
+
+		const urls = extractFontUrls(ff.src);
+		urls.forEach(({ url, format }) => {
+			if (!url || url.startsWith('local(')) return;
+			const key = `${cleanFamily}-${ff.weight}-${ff.style}-${format}`;
+			if (seen.has(key)) return;
+			seen.add(key);
+
+			const safeUrl = escapeHtmlAttr(url);
+			const safeFormat = escapeHtmlAttr(format);
+			const asAttr = safeFormat === 'woff2' || safeFormat === 'woff' || safeFormat === 'ttf' || safeFormat === 'otf'
+				? ' as="font" type="font/' + safeFormat + '" crossorigin'
+				: ' as="font" crossorigin';
+			links.push(`<link rel="preload" href="${safeUrl}"${asAttr}>`);
+		});
+	});
+
+	return links;
+}
+
+function estimateFontSize(format) {
+	const sizeMap = {
+		'woff2': 25000,
+		'woff': 40000,
+		'ttf': 80000,
+		'otf': 80000,
+		'eot': 80000,
+		'svg': 120000,
+		'truetype': 80000,
+		'opentype': 80000
+	};
+	return sizeMap[format] || 50000;
+}
+
+function formatBytes(bytes) {
+	if (bytes < 1024) return bytes + ' B';
+	if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(2) + ' KB';
+	return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function generatePerformanceReport(fontFaces) {
+	const report = [];
+
+	fontFaces.forEach(ff => {
+		const family = getQuoteless(ff.family);
+		const urls = extractFontUrls(ff.src);
+		urls.forEach(({ url, format }) => {
+			if (!url || url.startsWith('local(')) return;
+			const estimatedSize = estimateFontSize(format);
+			const uncompressedSize = format === 'woff2'
+				? estimatedSize * 3.2
+				: format === 'woff'
+					? estimatedSize * 2
+					: estimatedSize;
+
+			report.push({
+				fontFamily: family,
+				weight: ff.weight,
+				style: ff.style,
+				format: format,
+				url: url,
+				estimatedSize: estimatedSize,
+				estimatedSizeFormatted: formatBytes(estimatedSize),
+				uncompressedSize: Math.round(uncompressedSize),
+				uncompressedSizeFormatted: formatBytes(Math.round(uncompressedSize))
+			});
+		});
+	});
+
+	return report;
+}
+
+function formatReportAsTable(report) {
+	const headers = [ 'Font Family', 'Weight', 'Style', 'Format', 'Est. Size', 'Uncompressed' ];
+	const rows = report.map(r => [
+		r.fontFamily,
+		r.weight,
+		r.style,
+		r.format,
+		r.estimatedSizeFormatted,
+		r.uncompressedSizeFormatted
+	]);
+
+	const colWidths = headers.map((h, i) => {
+		return Math.max(h.length, ...rows.map(r => String(r[i]).length));
+	});
+
+	const separator = '+' + colWidths.map(w => '-'.repeat(w + 2)).join('+') + '+';
+	const headerRow = '| ' + headers.map((h, i) => h.padEnd(colWidths[i])).join(' | ') + ' |';
+	const dataRows = rows.map(r => '| ' + r.map((v, i) => String(v).padEnd(colWidths[i])).join(' | ') + ' |');
+
+	const totalSize = report.reduce((sum, r) => sum + r.estimatedSize, 0);
+	const totalRow = '| ' + [ 'TOTAL', '', '', '', formatBytes(totalSize), formatBytes(Math.round(report.reduce((sum, r) => sum + r.uncompressedSize, 0))) ]
+		.map((v, i) => String(v).padEnd(colWidths[i])).join(' | ') + ' |';
+
+	return [ separator, headerRow, separator, ...dataRows, separator, totalRow, separator ].join('\n');
+}
+
+function writePerformanceReport(report, config) {
+	if (!config) return;
+
+	const format = typeof config === 'string' ? config : (config.format || 'json');
+	const output = typeof config === 'object' ? config.output : null;
+	let content;
+
+	if (format === 'table') {
+		content = formatReportAsTable(report);
+	} else {
+		content = JSON.stringify(report, null, 2);
+	}
+
+	if (output) {
+		const outputPath = path.resolve(process.cwd(), output);
+		fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+		fs.writeFileSync(outputPath, content, 'utf8');
+	}
+
+	return content;
+}
+
+function writePreloadLinks(links, config) {
+	if (!config || !links.length) return;
+
+	const html = '<!DOCTYPE html>\n<html>\n<head>\n' + links.map(l => '  ' + l).join('\n') + '\n</head>\n</html>';
+
+	if (typeof config === 'string') {
+		const outputPath = path.resolve(process.cwd(), config);
+		fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+		fs.writeFileSync(outputPath, html, 'utf8');
+	} else if (typeof config === 'object' && config.output) {
+		const outputPath = path.resolve(process.cwd(), config.output);
+		fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+		fs.writeFileSync(outputPath, html, 'utf8');
+	}
+
+	return html;
+}
+
+// Font Subset Helpers
+
+function getSubsetConfig(family, weight, style, subsetConfig) {
+	if (!subsetConfig) return null;
+
+	const cleanFamily = getQuoteless(family);
+
+	const famConfig = subsetConfig[family] || subsetConfig[cleanFamily];
+	if (!famConfig) return null;
+
+	const key = weight + (style !== 'normal' ? ' ' + style : '');
+	const weightOnlyKey = weight;
+	const styleOnlyKey = style;
+	const allKey = '*';
+
+	if (famConfig[key]) return famConfig[key];
+	if (famConfig[weightOnlyKey]) return famConfig[weightOnlyKey];
+	if (famConfig[styleOnlyKey]) return famConfig[styleOnlyKey];
+	if (famConfig[allKey]) return famConfig[allKey];
+
+	return null;
+}
+
+function buildGoogleFontsSubsetUrl(originalUrl, unicodeRange) {
+	if (!originalUrl || !originalUrl.includes('fonts.gstatic.com')) return originalUrl;
+	if (!unicodeRange) return originalUrl;
+
+	return originalUrl;
+}
+
+function downloadFile(url, destPath, redirectCount) {
+	redirectCount = redirectCount || 0;
+	if (redirectCount > 5) {
+		return Promise.reject(new Error('Too many redirects (max 5)'));
+	}
+	return new Promise((resolve, reject) => {
+		const protocol = url.startsWith('https:') ? https : http;
+		const fullUrl = url.startsWith('//') ? 'https:' + url : url;
+
+		protocol.get(fullUrl, (response) => {
+			if (response.statusCode === 301 || response.statusCode === 302) {
+				const newUrl = response.headers.location;
+				response.resume();
+				return downloadFile(newUrl, destPath, redirectCount + 1).then(resolve).catch(reject);
+			}
+			if (response.statusCode !== 200) {
+				response.resume();
+				return reject(new Error('Failed to download: HTTP ' + response.statusCode + ' for ' + fullUrl));
+			}
+
+			fs.mkdirSync(path.dirname(destPath), { recursive: true });
+			const fileStream = fs.createWriteStream(destPath);
+			response.pipe(fileStream);
+
+			fileStream.on('finish', () => {
+				fileStream.close();
+				resolve(destPath);
+			});
+		}).on('error', reject);
+	});
+}
+
+async function processSubsetFonts(fontFaces, subsetConfig, hostedDir, result) {
+	const processedFaces = [];
+
+	for (const ff of fontFaces) {
+		const cleanFamily = getQuoteless(ff.family);
+		const subset = getSubsetConfig(ff.family, ff.weight, ff.style, subsetConfig);
+
+		if (!subset || !subset.unicodeRange) {
+			processedFaces.push(ff);
+			continue;
+		}
+
+		const urls = extractFontUrls(ff.src);
+		const newUrls = [];
+		let downloadFailed = false;
+
+		for (const { url, format } of urls) {
+			if (!url || url.startsWith('local(')) {
+				newUrls.push({ url, format, isLocal: true });
+				continue;
+			}
+
+			const safeFamily = cleanFamily.replace(/[^a-zA-Z0-9]/g, '_');
+			const fileName = `${safeFamily}-${ff.weight}-${ff.style}-${subset.unicodeRange.replace(/[^a-zA-Z0-9,+\-]/g, '_')}.${format.replace(/"/g, '')}`;
+			const destPath = path.resolve(process.cwd(), hostedDir, fileName);
+			const relativeUrl = (hostedDir.replace(/\\/g, '/').replace(/^\.?\//, '')) + '/' + fileName;
+
+			try {
+				if (!fs.existsSync(destPath)) {
+					await downloadFile(url, destPath);
+				}
+				newUrls.push({ url: relativeUrl, format, isLocal: false });
+			} catch (err) {
+				downloadFailed = true;
+				const warningMsg = `postcss-font-magician: Failed to download font "${cleanFamily}" (${ff.weight} ${ff.style}) from ${url}: ${err.message}. Using remote CDN URL as fallback.`;
+				if (result && result.warn) {
+					result.warn(warningMsg);
+				}
+				if (typeof console !== 'undefined' && console.warn) {
+					console.warn('[postcss-font-magician] ' + warningMsg);
+				}
+				if (result && result.messages) {
+					result.messages.push({
+						type: 'warning',
+						plugin: 'postcss-font-magician',
+						text: warningMsg,
+						font: {
+							family: cleanFamily,
+							weight: ff.weight,
+							style: ff.style,
+							url: url,
+							error: err.message
+						}
+					});
+				}
+				newUrls.push({ url, format, isLocal: false });
+			}
+		}
+
+		const formatHints = defaultOptions.formatHints;
+		const newSrc = newUrls.map(({ url, format, isLocal }) => {
+			if (isLocal) {
+				return 'local(' + url.replace(/^local\(/, '').replace(/\)$/, '') + ')';
+			}
+			const formatHint = '"' + (formatHints[format] || format) + '"';
+			return 'url(' + url + ') format(' + formatHint + ')';
+		}).join(',');
+
+		processedFaces.push({
+			...ff,
+			src: newSrc,
+			_subsetted: true,
+			_unicodeRange: subset.unicodeRange,
+			_downloadFailed: downloadFailed
+		});
+	}
+
+	return processedFaces;
+}
+
+// Font Fallback Helpers
+
+function getFallbackConfig(family, fallbacksConfig) {
+	if (!fallbacksConfig) return null;
+
+	const cleanFamily = getQuoteless(family);
+
+	if (fallbacksConfig[family]) return fallbacksConfig[family];
+	if (fallbacksConfig[cleanFamily]) return fallbacksConfig[cleanFamily];
+
+	for (const key in fallbacksConfig) {
+		if (key === '*') return fallbacksConfig[key];
+	}
+
+	return null;
+}
+
+function generateFallbackCSS(postcss, fontFaces, fallbacksConfig) {
+	const nodes = [];
+	const processedFamilies = new Set();
+
+	fontFaces.forEach(ff => {
+		const cleanFamily = getQuoteless(ff.family);
+		const fallback = getFallbackConfig(ff.family, fallbacksConfig);
+		if (!fallback) return;
+
+		const safeFamily = cleanFamily.replace(/[^a-zA-Z0-9-]/g, '-').toLowerCase();
+		if (processedFamilies.has(safeFamily)) return;
+		processedFamilies.add(safeFamily);
+
+		const fallbackChain = fallback.chain || [ 'sans-serif' ];
+		const fallbackString = fallbackChain.map(f => f.includes(' ') ? '"' + f + '"' : f).join(', ');
+		const fontFamilyActive = '"' + cleanFamily + '", ' + fallbackString;
+
+		const classRules = [
+			{ className: `font-${safeFamily}-inactive`, fontFamily: fallbackString },
+			{ className: `font-${safeFamily}-loading`, fontFamily: fallbackString },
+			{ className: `font-${safeFamily}-active`, fontFamily: fontFamilyActive },
+			{ className: `font-${safeFamily}-failed`, fontFamily: fallbackString }
+		];
+
+		classRules.forEach(({ className, fontFamily }) => {
+			const rule = postcss.rule({ selector: '.' + className });
+			rule.append(postcss.decl({ prop: 'font-family', value: fontFamily }));
+			nodes.push(rule);
+		});
+
+		const cssVarRules = [
+			{ selector: ':root', value: '"inactive"' },
+			{ selector: `.font-${safeFamily}-loading`, value: '"loading"' },
+			{ selector: `.font-${safeFamily}-active`, value: '"active"' },
+			{ selector: `.font-${safeFamily}-failed`, value: '"failed"' }
+		];
+
+		cssVarRules.forEach(({ selector, value }) => {
+			const rule = postcss.rule({ selector: selector });
+			rule.append(postcss.decl({ prop: `--font-${safeFamily}-status`, value: value }));
+			nodes.push(rule);
+		});
+	});
+
+	return nodes;
+}
+
+function buildAsyncLoaderWithFallbacks(fontFaces, fallbacksConfig) {
+	const fontsWithConfig = fontFaces.map(ff => {
+		const cleanFamily = getQuoteless(ff.family);
+		const fallback = getFallbackConfig(ff.family, fallbacksConfig);
+		return {
+			family: cleanFamily,
+			weight: ff.weight,
+			style: ff.style,
+			src: ff.src,
+			fallback: fallback ? {
+				chain: fallback.chain || [ 'sans-serif' ],
+				timeout: fallback.timeout || 3000,
+				onFailure: fallback.onFailure || 'swap'
+			} : null
+		};
+	});
+
+	return fontsWithConfig;
+}
+
 // CSS Methods
 
 function getValueByDeclaration(rule, property) {
@@ -350,115 +780,188 @@ function prepend(root, nodes) {
 }
 
 function plugin(initialOptions) {
-	// get configured option
 	const options = getConfiguredOptions(initialOptions || {});
-	// set the custom foundry
 	const foundries = {
 		...initialFoundries,
 		custom: options.custom
 	};
 
-	// return the plugin
 	return {
 		postcssPlugin: 'postcss-font-magician',
 		Once(root, { result, postcss, list }) {
-			// set font families in use
 			let fontFamiliesDeclared = {};
 			let hostedOption = options.hosted;
+			const subsetHostedDir = options.subset && options.subset._outputDir
+				? options.subset._outputDir
+				: './fonts-subsetted';
+			const hasSubset = options.subset && Object.keys(options.subset).length > 0;
+			const hasFallbacks = options.fallbacks && Object.keys(options.fallbacks).length > 0;
+			const hasCritical = options.criticalFonts && options.criticalFonts.length > 0;
+			const hasReport = !!options.performanceReport;
+			const hasNewFeatures = hasSubset || hasFallbacks || hasCritical || hasReport || options.async;
 
-			// if hosted fonts are present and permitted
 			if (hostedOption.length) {
 				options.foundries = [
 					'hosted',
 					...options.foundries.filter(f => f !== 'hosted')
 				];
 
-				// get the relative font path specified by the user
 				if (typeof hostedOption === 'string') {
 					hostedOption = hostedOption.split();
 				}
 
 				const relativePath = removeTrailingSlash(hostedOption[0]);
 
-				// get the relative path to the font style file
 				const relativeFontPath = root.source.input.file
 				? getRelativePath(root.source.input.file, relativePath.toString())
 				: null;
 
-				// use the custom font path specified by the user or the relative path
 				const customFontPath = hostedOption[1]
 				? removeTrailingSlash(hostedOption[1])
 				: relativeFontPath;
 
-				// set the hosted fonts by relative directory
 				foundries.hosted = getDirectoryFonts(relativePath, customFontPath, true);
 			} else {
-				// otherwise delete the hosted foundries
 				delete foundries.hosted;
 			}
 
-			// for each font face rule
 			root.walkAtRules('font-face', rule => {
-				// for each font-family declaration
 				rule.walkDecls('font-family', decl => {
-					// set the font family
 					const family = getQuoteless(decl.value);
-
-					// set the font family as declared
 					fontFamiliesDeclared[family] = true;
 				});
 			});
 
-			// for each font declaration
 			root.walkDecls(/^font(-family)?$/, decl => {
-				// set the font family as the first declared font family
 				const family = getFirstFontFamily(list, decl);
 
-				// if the font family is not declared
 				if (!fontFamiliesDeclared[family] && !isRuleIgnored(decl)) {
-					// set the font family as declared
 					fontFamiliesDeclared[family] = true;
 
-					// set the font face rules
 					const fontFaceRules = getFontFaceRules(postcss, decl, family, foundries, options);
 
-					// if the font face rules array is filled
 					if (fontFaceRules.length) {
-						// prepend the font face rules
 						prepend(root, fontFaceRules);
 					}
 				}
 			});
 
-			if (options.async) {
-				let fontFaces = [];
+			if (!hasNewFeatures) {
+				return;
+			}
 
-				// for each font face rule
+			function processAfter() {
+				let allFontFaces = [];
 				root.walkAtRules('font-face', rule => {
-					rule.remove();
-
-					fontFaces.push({
+					allFontFaces.push({
 						family: getValueByDeclaration(rule, 'font-family'),
 						weight: getValueByDeclaration(rule, 'font-weight'),
 						style: getValueByDeclaration(rule, 'font-style'),
-						src: getValueByDeclaration(rule, 'src')
+						src: getValueByDeclaration(rule, 'src'),
+						_node: rule
 					});
 				});
 
-				if (fontFaces) {
-					const asyncPath = path.resolve(process.cwd(), options.async)
+				function afterSubsetProcess(processedFaces) {
+					if (processedFaces) {
+						processedFaces.forEach((pf, idx) => {
+							if (pf._subsetted && allFontFaces[idx]._node) {
+								const node = allFontFaces[idx]._node;
+								node.walkDecls('src', decl => {
+									decl.value = pf.src;
+								});
+								if (pf._unicodeRange) {
+									let hasUnicodeRange = false;
+									node.walkDecls('unicode-range', () => {
+										hasUnicodeRange = true;
+									});
+									if (!hasUnicodeRange) {
+										node.append(postcss.decl({
+											prop: 'unicode-range',
+											value: pf._unicodeRange
+										}));
+									}
+								}
+							}
+						});
 
-					const asyncJs =
-					'(function(){' +
-					fs.readFileSync('loader.min.js', 'utf8') +
-					'loadFonts(' +
-					JSON.stringify(fontFaces) +
-					')' +
-					'})()';
+						allFontFaces = processedFaces.map(pf => ({
+							family: pf.family,
+							weight: pf.weight,
+							style: pf.style,
+							src: pf.src
+						}));
+					}
 
-					fs.writeFileSync(asyncPath, asyncJs);
+					if (hasCritical) {
+						const preloadLinks = generatePreloadLinks(allFontFaces, options.criticalFonts);
+						result.messages.push({
+							type: 'preload-links',
+							plugin: 'postcss-font-magician',
+							links: preloadLinks
+						});
+						writePreloadLinks(preloadLinks, options.preloadOutput);
+					}
+
+					if (hasReport) {
+						const report = generatePerformanceReport(allFontFaces);
+						const reportContent = writePerformanceReport(report, options.performanceReport);
+						result.messages.push({
+							type: 'performance-report',
+							plugin: 'postcss-font-magician',
+							report: report,
+							content: reportContent
+						});
+					}
+
+					if (hasFallbacks) {
+						const fallbackNodes = generateFallbackCSS(postcss, allFontFaces, options.fallbacks);
+						if (fallbackNodes.length) {
+							fallbackNodes.forEach(node => {
+								root.append(node);
+							});
+						}
+					}
+
+					if (options.async) {
+						let fontFaces = [];
+
+						root.walkAtRules('font-face', rule => {
+							fontFaces.push({
+								family: getValueByDeclaration(rule, 'font-family'),
+								weight: getValueByDeclaration(rule, 'font-weight'),
+								style: getValueByDeclaration(rule, 'font-style'),
+								src: getValueByDeclaration(rule, 'src')
+							});
+							rule.remove();
+						});
+
+						if (fontFaces.length) {
+							const asyncPath = path.resolve(process.cwd(), options.async);
+							const fontsWithFallbacks = buildAsyncLoaderWithFallbacks(fontFaces, options.fallbacks);
+
+							const asyncJs =
+							'(function(){' +
+							fs.readFileSync(path.resolve(__dirname, 'loader.min.js'), 'utf8') +
+							'loadFonts(' +
+							JSON.stringify(fontsWithFallbacks) +
+							')' +
+							'})()';
+
+							fs.writeFileSync(asyncPath, asyncJs);
+						}
+					}
+				}
+
+				if (hasSubset) {
+					return processSubsetFonts(allFontFaces, options.subset, subsetHostedDir, result).then(afterSubsetProcess);
+				} else {
+					afterSubsetProcess(null);
+					return undefined;
 				}
 			}
+
+			return processAfter();
 		}
 	};
 }
